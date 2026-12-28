@@ -1,36 +1,77 @@
 # palmem
 
-Long-term memory for persistent AI agents, in one SQLite file.
+**A memory for AI agents that keep working for days, weeks, or months.**
 
-- **Facts change without losing history.** When a fact changes, the old one gets an end date. The agent can answer both "where do I live?" and "where did I live before?"
-- **Two kinds of search.** Shared words (SQLite FTS5) and, optionally, similar meaning (embeddings). Each number is matched in every way people write it, so `15,000`, `15000`, and `15 000` are the same.
-- **Follows names.** If a fact says Tomas works at Lumen, the facts about Lumen come along too.
-- **Forget properly.** Delete a fact with its history, or erase past messages that contain specific words.
-- **Secrets are removed** before anything is saved: private keys and common API token shapes.
-- **No dependencies.** Standard library only, Python 3.12 or newer. You bring your own HTTP client if you want meaning search.
+Most AI memory just piles up notes. Then the notes go stale. The agent still "knows" you live in Rome after you moved to Oslo, and it can't tell which fact is current.
 
-## How it works
+palmem fixes that. It keeps every fact with its dates, so an agent always knows what is true **now**, and it can still answer "where did I live before?"
 
-```mermaid
-flowchart LR
-    U[Agent or user] -->|add / replace / end / delete / merge| M[Memory]
-    U -->|context / search / said| M
-    M --> F[(facts: versions with start and end)]
-    M --> W[(full-text index: words)]
-    M --> D[(dreams: change diary)]
-    M --> C[(messages: chat log)]
-    M -->|optional| E[Embedder: any async function]
-    E --> V[(vectors: meaning)]
-    M -->|words + meaning + names| R[Ranked results]
+It is one small Python package, stored in one SQLite file. No servers, no dependencies.
+
+---
+
+## See it in action
+
+```python
+from palmem import Memory, Store
+
+memory = Memory(Store("memory.db"))
+
+memory.add("Lives in Rome", private=False)
+rome = memory.facts(True)[0][0]
+oslo = memory.replace(rome, "Lives in Oslo", private=False)   # The fact changed. Nothing is erased.
+
+print(memory.told(oslo, False))
+# 2. Lives in Oslo (saved 2026-06-09) Before that: Lives in Rome (until 2026-06-09).
+# Dates will be the day you run it.
 ```
 
-```mermaid
-flowchart TB
-    A["Lives in Rome<br/>saved Jan 3, ended Jun 9"] -->|replaced_by| B["Lives in Oslo<br/>saved Jun 9, current"]
-    C["Works at Lumen"] -.->|linked by name| D["Lumen is in Berlin"]
+The agent now knows the current fact. It also knows the old one and when it changed.
+
+---
+
+## Why it matters for long-running agents
+
+A chatbot can forget a conversation when it ends. An agent that runs for weeks cannot afford to.
+
+It needs to:
+
+- **Remember** what it learned on day one, even after a restart.
+- **Update** facts when the world changes, without losing track of the old ones.
+- **Find** the right fact again, whether the question uses the same words or different ones.
+- **Forget** on request, completely.
+
+palmem covers the memory part of all four. Your agent decides what to do with it, and when.
+
+---
+
+## What you get
+
+- **History, not overwrites.** When a fact changes, the old version is kept with its dates.
+- **Smart search.** Finds facts by shared words, and by meaning if you add an embedding service. `15,000`, `15000`, and `15 000` count as the same number.
+- **Follows names.** Ask about Tomas, and it also brings up facts about Lumen, if Tomas works there.
+- **Safe by default.** Private keys and common API tokens are removed before anything is saved.
+- **Forget properly.** Delete a fact together with its history, or erase past messages that contain certain words.
+- **Simple to run.** One SQLite file. No database server. No dependencies. Python 3.12 or newer.
+- **Works offline.** Word search needs no internet. Meaning search is optional.
+
+---
+
+## How a change is stored
+
+Each fact is one row. A change never overwrites a row. It adds a new row and gives the old one an end date.
+
+```
+ Jan 3                    Jun 9
+ ┌────────────────┐       ┌────────────────┐
+ │ Lives in Rome  │ ───▶  │ Lives in Oslo  │  ← current
+ │ ended Jun 9    │       │                │
+ └────────────────┘       └────────────────┘
 ```
 
-Each fact is one row. A change never overwrites a row. It sets an end date on the old row and points it to the new one, so history can be shown.
+So the agent can answer both "where do I live?" (Oslo) and "where did I live before?" (Rome, until June 9).
+
+---
 
 ## Install
 
@@ -38,70 +79,72 @@ Each fact is one row. A change never overwrites a row. It sets an end date on th
 pip install -e .
 ```
 
-## Quick start
+Run `python3 example.py` for a short demo.
+
+---
+
+## Smarter search with meaning (optional)
+
+Word search finds "rent" when you type "rent". Meaning search also finds "monthly housing cost" when you type "rent".
+
+To turn it on, give palmem an embedding function. The package includes one for OpenRouter:
 
 ```python
-from palmem import Memory, Store
-
-store = Store("memory.db")       # ":memory:" for a throwaway memory
-memory = Memory(store)
-
-memory.add("Lives in Rome", private=False)
-rome = memory.facts(True)[0][0]
-memory.replace(rome, "Lives in Oslo", private=False)
-
-print(memory.told(rome, False))  # ... Before that: Lives in Rome (until ...).
-```
-
-Run `python3 example.py` for a short tour.
-
-## Meaning search
-
-Pass an embedder to `Memory`. An embedder is an async function that takes a list of texts and returns one vector per text, or `None` if it cannot.
-
-```python
+import asyncio
 import httpx
 from palmem import Memory, OpenRouterEmbedder, Store
 
-store = Store("memory.db")
-embedder = OpenRouterEmbedder(httpx.AsyncClient(), key="YOUR_KEY", store=store, daily_usd=0.10)
-memory = Memory(store, embed=embedder, embed_model=embedder.model)
+async def main():
+    store = Store("memory.db")
+    embedder = OpenRouterEmbedder(httpx.AsyncClient(), key="YOUR_KEY", store=store, daily_usd=0.10)
+    memory = Memory(store, embed=embedder, embed_model=embedder.model)
 
-await memory.embed_new()                        # Call now and then; it embeds facts that have no vector yet.
-ids = await memory.search("animal companion")   # Word and meaning results, best first.
+    await memory.embed_new()                        # Adds meaning to new facts.
+    best = await memory.search("animal companion", False)  # Best matches first.
+
+asyncio.run(main())
 ```
 
-If the embedder fails or is over its daily limit, search falls back to words only.
+- If the embedding service fails or you reach your daily limit, search still works with words.
+- palmem does not depend on httpx. You can pass any HTTP client with a `post()` method.
 
-Changing `embed_model` clears the old vectors, because vectors from different models cannot be compared.
+---
 
-## How the agent uses it
+## For agent builders: the basic loop
 
-Typical loop:
+1. **Before answering**, ask palmem for context with `memory.context(message, private)`, and put the result in your prompt.
+2. **When you learn a fact**, save it with `memory.add(...)`.
+3. **When a fact changes**, replace it with `memory.replace(...)`. The old one stays in history.
+4. **When a fact stops being true** and nothing replaces it, end it with `memory.end(...)`.
+5. **After a conversation**, let the model review what changed, and save the result with `apply_dream(...)`. All of it is saved, or none of it.
+6. **Store chat messages** with `store.add_message(...)`, so you can search past conversations later.
 
-1. Before answering, call `memory.context(message, private)` and put the result in the prompt.
-2. When the user states a fact, call `memory.add(...)`. When it changes, call `memory.replace(...)`. When it stops being true, call `memory.end(...)`.
-3. After a conversation goes quiet, have the model review it and call `apply_dream(...)` with the changes. It is all or nothing.
-4. Store chat messages with `store.add_message(role, content, private)` so `said()` and `erase_words()` can find them.
+The `private` flag marks facts that should only be shown in private. palmem keeps private facts out of reads that pass `private=False`. It does not decide which AI models see them, so check that before you send memory to any model.
 
-The `private` flag is yours to use. The package only keeps private facts out of reads that pass `private=False`. It does not decide which models may see them. Check that yourself before sending memory to any model.
+---
 
-## Limits and trade-offs
+## Limits
 
-- Up to 10,000 facts (`MAX_MEMORIES`). In the stress run, adding a fact took about 1.4 ms at that size, because each add checks for duplicates. Word search took a median of about 64 ms with meaning search on top. Meaning search compares against every stored vector. That took about 43 ms per search at 10,000 facts of 256 dimensions in a benchmark on one machine. It is fine for personal agents. For millions of facts you would want an approximate nearest-neighbour index.
-- `Memory` embeds private facts too, if you give it an embedder. Use a provider that does not keep data (`OpenRouterEmbedder` asks for this by default).
-- The table layout matches the one the Sentry agent uses in the watchtower project. I have not yet tested opening one of its database files, and no compatibility is promised before 1.0.
+- Up to **10,000 facts** by default. Change `MAX_MEMORIES` if you need more.
+- Searching against every stored meaning took about **64 ms** at 10,000 facts on one test machine. Fine for personal and small-team agents. Very large memories need a different index.
+- Embeddings are sent to the embedding provider. `OpenRouterEmbedder` asks the provider not to keep the text. Check your provider's policy for anything sensitive.
 
-## Not included
-
-Reminders, scheduling, chat bots, email or calendar tools, and the agent's personality. This package is the memory only.
+---
 
 ## Tests
 
 ```bash
-python3 -m unittest tests.test_memory -v   # 20 unit tests, a few seconds
+python3 -m unittest tests.test_memory -v   # 20 tests, a few seconds
 python3 -m tests.stress                    # 10,000 facts and 3,000 random changes, about 20 seconds
 ```
+
+---
+
+## What palmem is not
+
+palmem is **only the memory**. It doesn't run an agent, call tools, send messages, or schedule jobs. Use it inside whatever agent you build.
+
+---
 
 ## License
 
