@@ -4,4 +4,4 @@ from .openrouter import OpenRouterEmbedder
 from .store import Store, hide_secrets
 
 __all__ = ["Memory", "Store", "OpenRouterEmbedder", "hide_secrets", "numbers", "pack", "word_query", "KINDS", "SHOW_ALL"]
-__version__ = "0.1.0"
+__version__ = "0.1.1"

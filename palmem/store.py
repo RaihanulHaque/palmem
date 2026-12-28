@@ -7,9 +7,12 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-# Keys and tokens with a known shape. Never kept, even when someone pastes one by mistake.
+# Keys and tokens with a known shape. Never kept, even when someone pastes one by mistake. Passwords have no shape, so
+# they are not found.
 SECRETS = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)|"
-                     r"\b(?:sk-[\w-]{20,}|AIza[\w-]{30,}|gh[a-z]_\w{30,}|github_pat_\w{30,}|xox[a-z]-[\w-]{20,}|AKIA[A-Z0-9]{16}|"
+                     r"\b(?:sk-[\w-]{20,}|AIza[\w-]{30,}|gh[a-z]_\w{30,}|github_pat_\w{30,}|xox[a-z]-[\w-]{20,}|xapp-[\w-]{20,}|"
+                     r"A[KS]IA[A-Z0-9]{16}|[rs]k_(?:live|test)_\w{16,}|whsec_[\w+/=]{20,}|hf_[A-Za-z0-9]{30,}|npm_[A-Za-z0-9]{30,}|"
+                     r"pypi-[\w-]{50,}|glpat-[\w-]{20,}|GOCSPX-[\w-]{20,}|ya29\.[\w-]{20,}|SG\.[\w-]{16,}\.[\w-]{16,}|"
                      r"nvapi-[\w-]{20,}|pylf_\w{20,}|\d{8,10}:AA[\w-]{30,}|eyJ[\w-]{10,}\.[\w-]{10,}\.[\w-]{10,})", re.S)
 
 SCHEMA = """
@@ -32,6 +35,7 @@ class Store:
             Path(path).parent.mkdir(parents=True, exist_ok=True)
         self.tz, self.path = tz, path
         self.db = sqlite3.connect(path, isolation_level=None)
+        self.db.execute("PRAGMA secure_delete=ON")  # What is forgotten is overwritten in the file. Not every build does it.
         self.db.executescript(SCHEMA)
 
     def get(self, key, default=None):

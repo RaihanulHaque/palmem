@@ -12,6 +12,7 @@ palmem.OpenRouterEmbedder, or any function that returns one list of floats per t
 import logging
 import math
 import re
+import sqlite3
 import time
 from array import array
 from datetime import datetime
@@ -21,7 +22,8 @@ from .store import hide_secrets
 log = logging.getLogger("palmem")
 
 MAX_ERASED = 20  # Most messages that one "forget" may erase.
-MAX_MEMORIES = 10000
+MAX_MEMORIES = 10000  # Current facts. Older versions do not count.
+LONGEST_NUMBER = 30  # Digits. Longer ones are only searched as they are written.
 SHOW_ALL = 40  # Up to this many facts, all are shown. Above it, the core ones and the best matches are shown.
 KINDS = ("person", "preference", "project", "event", "fact")
 EMBED_REST = 120  # Seconds to wait before trying embeddings again after a failure.
@@ -57,6 +59,9 @@ def word_query(text):
     words = [word for word in split_words(text) if len(word) > 1]
     for number in numbers(text):
         whole = number.split(".")[0]
+        if len(whole) > LONGEST_NUMBER:
+            words.append(number)
+            continue
         thousands = f"{int(whole):,}"
         lakhs = re.sub(r"(?<=\d)(?=(\d\d)+$)", ",", whole[:-3]) + "," + whole[-3:] if len(whole) > 3 else whole
         words += [number, *(style.replace(",", " ") for style in (thousands, lakhs))]
@@ -96,6 +101,9 @@ class Memory:
                 INSERT INTO messages_words(messages_words, rowid, content) VALUES ('delete', old.id, old.content);
                 INSERT INTO messages_words(rowid, content) VALUES (new.id, new.content); END;
             INSERT INTO messages_words(messages_words) VALUES ('rebuild');""")
+        if sqlite3.sqlite_version_info >= (3, 42):  # Forgotten words leave the search index at once, not some day later.
+            for index in ("facts_words", "messages_words"):
+                self.db.execute(f"INSERT INTO {index}({index}, rank) VALUES ('secure-delete', 1)")
         if store.get("embed_model") != embed_model:  # Vectors from different models cannot be compared.
             self.db.execute("UPDATE facts SET vector=NULL")
             store.set("embed_model", embed_model)
@@ -103,13 +111,17 @@ class Memory:
     # Writing
     def add(self, text, private, kind="fact", core=False, source="agent"):
         """Saves one memory and returns its number. A repeated fact returns the number it already has."""
+        return self._save(text, private, kind, core, source)
+
+    def _save(self, text, private, kind, core, source, instead=False):
+        """instead: the new fact takes the place of a current one, so it fits even when the memory is full."""
         text = " ".join(hide_secrets(text).split())[:1000 if kind == "talk" else 400]
         if not text:
             raise ValueError("there is nothing to save")
         for row, saved in self.db.execute("SELECT id, fact FROM facts WHERE ended IS NULL AND private<=?", (private,)):
             if same(saved, text):
                 return row
-        if self.db.execute("SELECT COUNT(*) FROM facts").fetchone()[0] >= MAX_MEMORIES:
+        if not instead and self.db.execute("SELECT COUNT(*) FROM facts WHERE ended IS NULL").fetchone()[0] >= MAX_MEMORIES:
             raise ValueError("memory is full, forget something first")
         return self.db.execute("INSERT INTO facts (fact, private, kind, core, source, created) VALUES (?,?,?,?,?,?)",
                                (text, private, kind, core, source, time.time())).lastrowid
@@ -120,7 +132,7 @@ class Memory:
                               (row, private)).fetchone()
         if old is None:
             return None
-        new = self.add(text, private, *old, source)
+        new = self._save(text, private, *old, source, instead=True)
         if new != row:
             self.db.execute("UPDATE facts SET ended=?, replaced_by=? WHERE id=?", (time.time(), new, row))
         return new
@@ -131,13 +143,27 @@ class Memory:
                                (time.time(), row, private)).rowcount > 0
 
     def delete(self, row, private):
-        """Forget completely, together with the older versions of the same fact."""
+        """Deletes a fact together with its older versions. Chat messages that mention it stay: use forget() for both."""
         if not self.db.execute("SELECT 1 FROM facts WHERE id=? AND private<=?", (row, private)).fetchone():
             return False
         gone = self.db.execute("WITH RECURSIVE chain(id) AS (SELECT ? UNION SELECT facts.id FROM facts JOIN chain "
                                "ON facts.replaced_by=chain.id) DELETE FROM facts WHERE id IN chain RETURNING fact", (row,)).fetchall()
         self.erase_notes(lambda line: any(fact.lower() in line.lower() for fact, in gone), private)
         return True
+
+    def forget(self, row, words, private):
+        """Deletes a fact, its older versions, and the past messages that contain all of these words. All or nothing.
+
+        Give two or three words that together appear only in messages about it. Returns how many messages were erased,
+        or None if there is no such fact. Raises ValueError if the words are too few or match too many messages."""
+        self.db.execute("BEGIN")
+        try:
+            erased = self.erase_words(words, private) if self.delete(row, private) else None
+            self.db.execute("COMMIT")
+            return erased
+        except BaseException:
+            self.db.execute("ROLLBACK")
+            raise
 
     def erase_notes(self, gone, private):
         """Removes the lines of the dream diary for which gone(line) is true."""
@@ -179,7 +205,7 @@ class Memory:
             return None
         core = any(self.db.execute("SELECT core FROM facts WHERE id=?", (row,)).fetchone()[0] for row in rows)
         kind = self.db.execute("SELECT kind FROM facts WHERE id=?", (rows[0],)).fetchone()[0]
-        new = self.add(text, private, kind, core, source)
+        new = self._save(text, private, kind, core, source, instead=True)
         for row in rows:
             if row != new:
                 self.db.execute("UPDATE facts SET ended=?, replaced_by=?, joined=1 WHERE id=?", (time.time(), new, row))
@@ -294,25 +320,21 @@ class Memory:
     # Embeddings
     async def embed(self, texts):
         """Packed vectors, or None if there is no embedder or it is unavailable right now."""
-        if self.embed_fn is None:
+        if self.embed_fn is None or time.time() < self.embed_after:
             return None
         try:
             vectors = await self.embed_fn(texts)
-            if vectors is None or len(vectors) != len(texts):
-                return None
-            return [pack(vector) for vector in vectors]
+            if vectors is not None and len(vectors) == len(texts):
+                return [pack(vector) for vector in vectors]
         except Exception as error:  # Any failure just means word search only for now.
-            log.warning("embedding failed: %s", type(error).__name__)
-            return None
+            log.warning("embedding failed, using word search for %s seconds: %s", EMBED_REST, type(error).__name__)
+        self.embed_after = time.time() + EMBED_REST  # Or every search would wait for a service that is down.
+        return None
 
     async def embed_new(self):
         """Embeds facts that do not have a vector yet. Call it now and then, for example after each add."""
         rows = self.db.execute("SELECT id, fact FROM facts WHERE vector IS NULL LIMIT 50").fetchall()
-        if not rows or time.time() < self.embed_after:
-            return
-        vectors = await self.embed([fact for _, fact in rows])
-        if vectors is None:
-            self.embed_after = time.time() + EMBED_REST
-        else:
+        vectors = await self.embed([fact for _, fact in rows]) if rows else None
+        if vectors:
             self.db.executemany("UPDATE facts SET vector=? WHERE id=?",
                                 [(vector, row) for (row, _), vector in zip(rows, vectors)])

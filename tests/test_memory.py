@@ -1,5 +1,8 @@
+import tempfile
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 from palmem import Memory, OpenRouterEmbedder, Store, hide_secrets, numbers, word_query
 
@@ -151,6 +154,91 @@ class MemoryTests(unittest.IsolatedAsyncioTestCase):
         self.memory.add("Lives in Oslo", False)
         text = await self.memory.context("where do I live", False)
         self.assertIn("Lives in Oslo", text)
+
+    async def test_common_tokens_are_removed_and_normal_words_stay(self):
+        # Built from parts, so that no scanner takes these for real keys.
+        for start, rest in (("sk_live" + "_", "a1" * 12), ("rk_test" + "_", "a1" * 12), ("hf" + "_", "aB" * 17),
+                            ("AK" + "IA", "A1" * 8), ("AS" + "IA", "A1" * 8), ("glpat" + "-", "a1" * 10),
+                            ("npm" + "_", "a1" * 18), ("GOCSPX" + "-", "a1" * 14), ("whsec" + "_", "a1" * 16)):
+            self.assertEqual(hide_secrets(f"use {start}{rest} now"), "use (secret removed) now", start)
+        for text in ("Asia is large", "npm_install is a step", "ask_live_support about the hf_model", "Pays 15,000 rent"):
+            self.assertEqual(hide_secrets(text), text)
+
+    async def test_forget_removes_the_fact_its_history_and_the_messages(self):
+        old = self.memory.add("Diagnosed with asthma in Quillburg", True)
+        new = self.memory.replace(old, "Asthma from Quillburg is cured", True)
+        self.store.add_message("user", "I got asthma in Quillburg", True)
+        self.store.add_message("user", "Quillburg is a nice town", True)
+        self.assertEqual(self.memory.forget(new, "asthma Quillburg", True), 1)
+        self.assertEqual(self.memory.facts(True), [])
+        self.assertEqual(self.memory.said("asthma", True), "")
+        self.assertIn("nice town", self.memory.said("Quillburg", True))
+        self.assertIsNone(self.memory.forget(new, "nice town", True))  # No such fact, so no message is erased.
+        self.assertIn("nice town", self.memory.said("Quillburg", True))
+
+    async def test_forget_changes_nothing_when_the_words_are_refused(self):
+        row = self.memory.add("Has asthma", True)
+        self.store.add_message("user", "I have asthma", True)
+        with self.assertRaises(ValueError):
+            self.memory.forget(row, "asthma", True)
+        self.assertEqual(self.memory.facts(True), [(row, "Has asthma")])
+        self.assertIn("asthma", self.memory.said("asthma", True))
+
+    async def test_forgotten_words_are_not_left_in_the_file(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "memory.db"
+            store = Store(str(path))
+            memory = Memory(store)
+            for number in range(50):
+                memory.add(f"Filler fact {number}", True)
+                store.add_message("user", f"Filler message {number}", True)
+            row = memory.add("Diagnosed with zanthoma in Quillburg", True)
+            store.add_message("user", "I have zanthoma, said Quillburg", True)
+            self.assertIn(b"zanthoma", path.read_bytes())
+            memory.forget(row, "zanthoma Quillburg", True)
+            store.db.close()
+            for word in (b"zanthoma", b"anthoma", b"uillburg"):  # The index may share a first letter between words.
+                self.assertNotIn(word, path.read_bytes())
+
+    async def test_old_versions_do_not_fill_the_memory(self):
+        with mock.patch("palmem.memory.MAX_MEMORIES", 2):
+            row = self.memory.add("Weighs 80 kg", False)
+            other = self.memory.add("Lives in Oslo", False)
+            for weight in range(70, 80):  # Full, but a change takes the place of the old fact.
+                row = self.memory.replace(row, f"Weighs {weight} kg", False)
+            with self.assertRaises(ValueError):
+                self.memory.add("Likes tea", False)
+            self.assertIsNotNone(self.memory.merge([row, other], "Lives in Oslo and weighs 79 kg", False))
+            self.memory.add("Likes tea", False)
+
+    async def test_search_rests_after_the_embedder_fails(self):
+        calls, works = [], True
+
+        async def embed(texts):
+            calls.append(texts)
+            if not works:
+                raise ConnectionError("provider down")
+            return await fake_embed(texts)
+
+        memory = Memory(self.store, embed=embed, embed_model="fake")
+        memory.add("Owns a dog", False)
+        await memory.embed_new()
+        works = False
+        for _ in range(5):
+            self.assertEqual(len(await memory.search("dog", False)), 1)
+        self.assertEqual(len(calls), 2)  # One that worked, one that failed, then no more.
+        works = True
+        memory.embed_after = 0  # The rest is over.
+        self.assertEqual(len(await memory.search("animal", False)), 1)
+
+    async def test_very_long_number_does_not_break_search(self):
+        self.memory.add("Lives in Oslo", False)
+        self.assertEqual(len(await self.memory.search("Oslo " + "9" * 5000, False)), 1)
+        self.assertEqual(self.memory.merge([1, 1], "9" * 5000, False), None)
+
+    async def test_long_number_is_still_found_as_written(self):
+        self.memory.add("The serial is " + "7" * 40, False)
+        self.assertEqual(len(await self.memory.search("7" * 40, False)), 1)
 
     async def test_word_query_handles_empty_text(self):
         self.assertEqual(word_query("   "), "")

@@ -39,7 +39,7 @@ It needs to:
 - **Remember** what it learned on day one, even after a restart.
 - **Update** facts when the world changes, without losing track of the old ones.
 - **Find** the right fact again, whether the question uses the same words or different ones.
-- **Forget** on request, completely.
+- **Forget** on request.
 
 palmem covers the memory part of all four. Your agent decides what to do with it, and when.
 
@@ -50,8 +50,8 @@ palmem covers the memory part of all four. Your agent decides what to do with it
 - **History, not overwrites.** When a fact changes, the old version is kept with its dates.
 - **Smart search.** Finds facts by shared words, and by meaning if you add an embedding service. `15,000`, `15000`, and `15 000` count as the same number.
 - **Follows names.** Ask about Tomas, and it also brings up facts about Lumen, if Tomas works there.
-- **Safe by default.** Private keys and common API tokens are removed before anything is saved.
-- **Forget properly.** Delete a fact together with its history, or erase past messages that contain certain words.
+- **Removes common keys.** Private keys and well-known API tokens (OpenAI, AWS, GitHub, Stripe, Hugging Face and others) are removed before anything is saved. It cannot recognise passwords or every kind of token, so don't rely on it alone.
+- **Forget properly.** `memory.forget(...)` deletes a fact, its older versions, and the past messages about it.
 - **Simple to run.** One SQLite file. No database server. No dependencies. Python 3.12 or newer.
 - **Works offline.** Word search needs no internet. Meaning search is optional.
 
@@ -105,7 +105,7 @@ async def main():
 asyncio.run(main())
 ```
 
-- If the embedding service fails or you reach your daily limit, search still works with words.
+- If the embedding service fails or you reach your daily limit, search still works with words. palmem tries the service again after two minutes.
 - palmem does not depend on httpx. You can pass any HTTP client with a `post()` method.
 
 ---
@@ -118,6 +118,7 @@ asyncio.run(main())
 4. **When a fact stops being true** and nothing replaces it, end it with `memory.end(...)`.
 5. **After a conversation**, let the model review what changed, and save the result with `apply_dream(...)`. All of it is saved, or none of it.
 6. **Store chat messages** with `store.add_message(...)`, so you can search past conversations later.
+7. **When someone says "forget it"**, call `memory.forget(number, "two specific words", private)`. The words choose which past messages are erased too. `memory.delete(number, private)` removes only the fact, so messages that mention it can still be found.
 
 The `private` flag marks facts that should only be shown in private. palmem keeps private facts out of reads that pass `private=False`. It does not decide which AI models see them, so check that before you send memory to any model.
 
@@ -125,7 +126,8 @@ The `private` flag marks facts that should only be shown in private. palmem keep
 
 ## Limits
 
-- Up to **10,000 facts** by default. Change `MAX_MEMORIES` if you need more.
+- Up to **10,000 current facts** by default. Older versions don't count. To allow more, set `palmem.memory.MAX_MEMORIES`.
+- Forgetting cannot reach copies outside the file, such as backups, logs, or text you already sent to a model.
 - Searching against every stored meaning took about **64 ms** at 10,000 facts on one test machine. Fine for personal and small-team agents. Very large memories need a different index.
 - Embeddings are sent to the embedding provider. `OpenRouterEmbedder` asks the provider not to keep the text. Check your provider's policy for anything sensitive.
 
@@ -134,7 +136,7 @@ The `private` flag marks facts that should only be shown in private. palmem keep
 ## Tests
 
 ```bash
-python3 -m unittest tests.test_memory -v   # 20 tests, a few seconds
+python3 -m unittest tests.test_memory -v   # 28 tests, a few seconds
 python3 -m tests.stress                    # 10,000 facts and 3,000 random changes, about 20 seconds
 ```
 
